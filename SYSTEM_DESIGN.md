@@ -1,0 +1,146 @@
+# System Design Document: Talent Forge Backend
+
+Welcome to the **Talent Forge Backend** system design guide. This document is crafted to help you learn and understand real-world production system design concepts through the lens of this AI-powered Job Description (JD) generation and management platform.
+
+---
+
+## 1. System Architecture Overview
+
+The system is structured as a modern, asynchronous web API service using **FastAPI** as the backend web framework, **PostgreSQL** as the primary relational database, and **Redis** for state caching, session management, and rate limiting.
+
+### Architectural Diagram
+Below is the system communication flow, showing how requests propagate from the client through to databases, caching layers, and external APIs (NVIDIA AI models and HR integrations):
+
+```mermaid
+graph TD
+    Client[Web Browser / Frontend] -->|HTTPS & JSON| API[FastAPI Web Server]
+    
+    subgraph Web & Middleware Layer
+        API --> CORS[CORS / Request Size Validator]
+        API --> Auth[JWT & MFA Authentication]
+        API --> Limiter[Rate Limiter / SlowAPI]
+    end
+
+    subgraph Data & Caching Layer
+        API -->|Async Engine / SQLAlchemy| DB[(PostgreSQL Database)]
+        API -->|Redis Protocol| Cache[(Redis Cache & Session Store)]
+    end
+
+    subgraph External & AI Integration Layer
+        API -->|NVIDIA NIM SDK| LLM[NVIDIA NIM: Mistral AI]
+        API -->|OAUTH2 & REST| CSOD[Cornerstone OnDemand API]
+        API -->|REST / Excel| Saba[Saba TalentLink]
+        API -->|SMTP| MailServer[Email OTP Server]
+    end
+    
+    style API fill:#f9f,stroke:#333,stroke-width:2px
+    style DB fill:#9cf,stroke:#333,stroke-width:2px
+    style Cache fill:#ff9,stroke:#333,stroke-width:2px
+    style LLM fill:#cfc,stroke:#333,stroke-width:2px
+```
+
+---
+
+## 2. Component Design & Responsibilities
+
+### A. FastAPI Server (`app/main.py`)
+FastAPI serves as the core ASGI application server. It coordinates request validation, exceptions routing, and middleware pipelines.
+*   **RequestIDMiddleware**: Dynamically embeds a UUID (Request ID) in the HTTP context header (`x-request-id`) to enable distributed tracing.
+*   **RequestSizeLimitMiddleware**: Restricts incoming body payloads to a max of 10MB to protect against Denial of Service (DoS) attacks.
+*   **RejectPathOverrideHeadersMiddleware**: Strips path override headers (e.g., `x-original-url`) to mitigate host and routing injection attacks.
+
+### B. Core Database Architecture (`app/models/models.py`)
+The system uses PostgreSQL for structured relational data. It utilizes SQLAlchemy 2.0's ORM mapped columns for type-safe database queries. Key tables include:
+1.  **Organizations & Users**: Teams belong to an `Organization`. Users have assigned roles (`Super_Admin`, `Admin`, `Manager`, `HR`, `User`) and MFA configs.
+2.  **JobDescriptions**: Contains schema data for job titles, templates, status (`draft`, `final`, `in_review`, etc.), custom JSONB fields, and version history.
+3.  **OrgTemplates**: Brand-new modular table allowing people within an organization to create their own templates with customized designs, colors, themes, and structures.
+4.  **CSODConnections & Saba**: Encrypted external credentials to authenticate and push generated JDs to Cornerstone or Saba LMS systems.
+
+### C. Redis Cache Service (`app/services/cache_service.py`)
+Redis is utilized to offload heavy read queries (e.g., skill taxonomy and templates list) from PostgreSQL.
+*   **Session Management**: Keeps track of active user tokens and multi-factor authentication statuses.
+*   **Token Blacklisting**: Revoked tokens are cached with a Time-To-Live (TTL) matching the token's expiration.
+
+---
+
+## 3. Database Schema & Data Models
+
+The following ERD shows the relationships between key entities in the database:
+
+```mermaid
+erDiagram
+    ORGANIZATION ||--o{ USER : "has members"
+    ORGANIZATION ||--o{ TEMPLATE : "defines templates"
+    ORGANIZATION ||--o{ ORG_TEMPLATE : "defines custom templates"
+    ORGANIZATION ||--o{ JOB_DESCRIPTION : "owns job descriptions"
+    ORGANIZATION ||--o{ CSOD_CONNECTION : "manages integrations"
+    
+    USER ||--o{ JOB_DESCRIPTION : "creates"
+    USER ||--o{ ORG_TEMPLATE : "creates"
+    USER ||--o{ CANDIDATE_JD_ASSIGNMENT : "manages/receives"
+    
+    JOB_DESCRIPTION ||--o{ JD_EXPORT_LOG : "logs exports"
+    JOB_DESCRIPTION ||--o{ CANDIDATE_JD_ASSIGNMENT : "assigned in"
+    JOB_DESCRIPTION ||--o| ORG_TEMPLATE : "uses"
+```
+
+### Key Models Defined
+*   **`Organization`**: Multi-tenant isolation boundary containing tenant branding configurations.
+*   **`User`**: Identifies administrative or hiring team members with fine-grained role-based access control (RBAC).
+*   **`OrgTemplate`**: Self-contained, custom-styled templates created by organization members with customized themes/structures.
+*   **`JobDescription`**: The main business asset, containing structured requirements parsed/generated by AI. Uses the PostgreSQL `JSONB` data type to support flexible, dynamic schema properties (e.g., custom attributes per organization) while allowing fast indexing.
+
+---
+
+## 4. Key Architectural Pipelines
+
+### Pipeline A: AI-Powered Job Description Generation
+The generation sequence integrates LLMs safely using template-based prompt engineering.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Router as Jd_routes
+    participant LLM as NVIDIA NIM / Mistral AI
+    participant DB as PostgreSQL
+    
+    User->>Router: POST /generate_jd (Prompt + Template ID)
+    Router->>DB: Fetch Template & Check Org Limits
+    DB-->>Router: Template Structure & Word Limits
+    Router->>LLM: Send structured prompt (Mistral AI)
+    LLM-->>Router: Return raw text / JSON response
+    Router->>Router: Parse & Sanitize content
+    Router->>DB: Store JobDescription (Status: draft)
+    DB-->>Router: Persisted JD Object
+    Router-->>User: Return generated JD
+```
+
+### Pipeline B: Cornerstone OnDemand (CSOD) Sync Pipeline
+Pushing a finalized Job Description to an external Human Resources Information System (HRIS):
+
+1.  **Authorization**: The backend retrieves stored `CSODConnection` settings.
+2.  **Decryption**: Credentials (Client ID, Secret, Base URL) are decrypted at runtime.
+3.  **REST Push**: The system calls CSOD's external OAUTH endpoint, obtains a short-lived bearer token, formats the JD into a CSOD Organizational Unit (OU) payload, and dispatches it.
+4.  **Logging**: Status is marked as `pushed_to_csod` and recorded in the database audit log.
+
+---
+
+## 5. Security Best Practices Implemented
+
+When designing systems, security must be built-in, not bolted on. This project illustrates several foundational security patterns:
+
+| Security Pattern | Implementation Details |
+| :--- | :--- |
+| **Authentication & AuthZ** | OAuth2 Password Bearer flow with secure JWT. Custom route dependencies check user roles (RBAC). |
+| **Multi-Factor Authentication** | Uses TOTP (Time-based One-Time Password) with backup codes. Session verification status stored in Redis. |
+| **Data Protection** | Sensitive integration secrets (CSOD/Saba client credentials) are encrypted before insertion into PostgreSQL using AES keys from environment variables. |
+| **Rate Limiting** | SlowAPI (based on token bucket algorithm) protects resource-intensive endpoints (like login and AI generation) against brute-force and DDoS. |
+| **SQL Injection Prevention** | Full utilization of SQLAlchemy's Query compiler, avoiding raw SQL string concatenation. |
+
+---
+
+## 6. Real-World Design Decisions to Learn From
+
+1.  **Relational Database with JSONB Fields**: Using PostgreSQL's JSONB for the JD structure is a classic hybrid-schema pattern. It allows you to maintain clean relational data for users and organizations, while still letting the AI write complex, nested, schema-free JD sections that can change depending on the company's template.
+2.  **Circuit Breaker & Retry Patterns**: In integrations and AI routes, the system utilizes `tenacity` for retrying transient connection drops.
+3.  **Audit Logs**: Action histories (like JD exports and logins) are recorded in dedicated logging tables, ensuring compliance and activity tracking for enterprise tenants.
