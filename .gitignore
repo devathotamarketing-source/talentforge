@@ -106,3 +106,43 @@ coverage/
 alembic/versions/__pycache__/
 alembic/__pycache__/
 alembic/*.pyc
+
+# Local reference / duplicate backend snapshot — not part of deployable backend
+prod_app/
+
+# Scratch scripts and one-off dev files
+scratch/
+scratch_*.py
+check_fields.py
+patch_oauth_routes.py
+
+# User uploads and generated private assets (serve from disk in prod, not git)
+private/
+
+# Internal analysis / audit docs (keep README.md and .env.example)
+*_ANALYSIS*.md
+*_AUDIT*.md
+*_REPORT*.md
+*_DOCUMENTATION*.md
+*_CLARIFICATION*.md
+*_IMPLEMENTATION*.md
+*_SUMMARY*.md
+SYSTEM_DESIGN.md
+UV_UVICORN_SETUP.md
+DATABASE_SETUP.md
+MIGRATE_JD_API.md
+FOUNDATION_PIPELINE_STEPS.md
+candidate_endpoints.md
+digital_signature_documentation.md
+jd_assignment_digital_signature_documentation.md
+enhancements.md
+fixed_issues_summary.md
+
+# Agent / editor
+.cursor/
+assets/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
